@@ -1,0 +1,6 @@
+# 打包产物（发布时用 GitHub Release 传 zip，不要进仓库）
+*.zip
+
+# 系统文件
+.DS_Store
+Thumbs.db
