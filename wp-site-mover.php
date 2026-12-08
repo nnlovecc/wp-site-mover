@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       WP 搬站助手
  * Plugin URI:        https://993629.xyz/
- * Description:       从另一个 WordPress 站点搬运文章、页面、分类、标签与媒体库，并把文章中的图片、视频下载到本地并替换为本地链接。支持分批搬运、断点续搬、文章内链替换。
- * Version:           1.0.0
+ * Description:       从另一个 WordPress 站点搬运文章、页面、分类、标签与媒体库，并把文章中的图片、视频下载到本地并替换为本地链接。支持分批搬运、断点续搬、文章内链替换；文章作者按源站同步，源站没有同名用户时自动新建。
+ * Version:           1.1.0
  * Requires at least: 5.6
  * Requires PHP:      7.4
  * Author:            张爱洪
@@ -14,12 +14,13 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('WSM_VERSION', '1.0.0');
+define('WSM_VERSION', '1.1.0');
 define('WSM_OPT_MEDIA_MAP', 'wsm_media_map');   // 旧媒体 URL => ['url' => 新 URL, 'id' => 附件 ID]
 define('WSM_OPT_POST_MAP', 'wsm_post_map');     // 旧文章 ID => 新文章 ID
 define('WSM_OPT_LINK_MAP', 'wsm_link_map');     // 旧文章链接 => 新文章链接
 define('WSM_OPT_TERM_MAP', 'wsm_term_map');     // cat_旧ID / tag_旧ID => 新 term_id
 define('WSM_OPT_LOG', 'wsm_log');               // 搬运日志（最近 200 行）
+define('WSM_OPT_AUTHOR_MAP', 'wsm_author_map'); // 源站作者 ID => 本站用户 ID
 
 define('WSM_MEDIA_EXTS', 'jpg,jpeg,png,gif,webp,svg,bmp,ico,avif,mp4,m4v,webm,mov,avi,mkv,mp3,wav,ogg,oga,pdf');
 
@@ -46,7 +47,7 @@ function wsm_admin_page() {
     ?>
     <div class="wrap">
         <h1>WP 搬站助手 <span style="font-size:13px;color:#666;">v<?php echo esc_html(WSM_VERSION); ?></span></h1>
-        <p>从另一个 WordPress 站点搬运全部内容到本站：文章、页面、分类、标签、媒体库，并把文章里的图片、视频下载到本站媒体库，链接全部换成本地链接。</p>
+        <p>从另一个 WordPress 站点搬运全部内容到本站：文章、页面、分类、标签、媒体库，并把文章里的图片、视频下载到本站媒体库，链接全部换成本地链接。文章作者按源站同步，源站没有同名用户时自动新建同名作者账号。</p>
 
         <div class="notice notice-info inline" style="margin:10px 0;">
             <p><strong>使用前请确认：</strong></p>
@@ -55,6 +56,7 @@ function wsm_admin_page() {
                 <li>源站点如果是公开站，不用填账号密码；如果源站设置了登录可见或想搬运草稿、私密文章，请填写源站管理员的用户名和<strong>应用密码</strong>（源站后台 → 用户 → 个人资料 → 应用密码）；</li>
                 <li>搬运按批次进行，每批默认 5 篇文章，大视频可能因服务器超时下载失败，失败的文件会保留原链接并记入日志，可稍后单独重试；</li>
                 <li>已搬运过的文章会自动跳过（按旧 ID 识别），中途中断后点“开始搬运”可以断点续搬。</li>
+                <li>已搬过的文章如果作者不对，填好源站地址后点“修复文章作者”可以按源站重新同步作者，不会重复导入文章。</li>
             </ol>
         </div>
 
@@ -97,6 +99,7 @@ function wsm_admin_page() {
             <button type="button" id="wsm_btn_start" class="button button-primary">开始搬运</button>
             <button type="button" id="wsm_btn_stop" class="button" disabled>停止</button>
             <button type="button" id="wsm_btn_reset" class="button">清空搬运记录</button>
+            <button type="button" id="wsm_btn_fix_authors" class="button">修复文章作者</button>
             <span id="wsm_test_result" style="margin-left:10px;"></span>
         </p>
 
@@ -193,6 +196,39 @@ function wsm_admin_page() {
                 if (res.success) { log('搬运记录已清空。', 'ok'); $('#wsm_log').text('记录已清空，等待开始…'); setProgress(0, 0, '就绪。'); }
                 else log('清空失败：' + (res.data || ''), 'err');
             });
+        });
+
+        /* ---- 修复文章作者 ---- */
+        $('#wsm_btn_fix_authors').on('click', function(){
+            if (WSM.running) return;
+            WSM.source = $.trim($('#wsm_source').val());
+            WSM.user = $.trim($('#wsm_user').val());
+            WSM.pass = $.trim($('#wsm_pass').val());
+            if (!WSM.source) { alert('请先填源站点地址。'); return; }
+            WSM.running = true;
+            $('#wsm_btn_start').prop('disabled', true);
+            $('#wsm_btn_fix_authors').prop('disabled', true);
+            $('#wsm_log').text('');
+            log('开始修复文章作者：' + WSM.source);
+            var offset = 0, updated = 0, skipped = 0, failed = 0;
+            (function batch(){
+                ajax('wsm_fix_authors', { offset: offset }).done(function(res){
+                    if (!res.success) { log('修复失败：' + (res.data || ''), 'err'); return fixDone(); }
+                    var d = res.data;
+                    updated += d.updated; skipped += d.skipped; failed += d.failed;
+                    offset = d.next_offset;
+                    setProgress(offset, d.total || offset, '修复作者中');
+                    if (d.log) d.log.forEach(function(m){ log(m, m.indexOf('失败') >= 0 ? 'err' : ''); });
+                    if (d.has_more) batch();
+                    else { log('作者修复完成：更新 ' + updated + ' 篇，未变 ' + skipped + ' 篇，失败 ' + failed + ' 篇。', 'ok'); fixDone(); }
+                }).fail(function(xhr){ log(failMsg(xhr), 'err'); fixDone(); });
+            })();
+            function fixDone(){
+                WSM.running = false;
+                $('#wsm_btn_start').prop('disabled', false);
+                $('#wsm_btn_fix_authors').prop('disabled', false);
+                setProgress(0, 0, '就绪。');
+            }
         });
 
         /* ---- 开始搬运 ---- */
@@ -330,6 +366,7 @@ add_action('wp_ajax_wsm_import_type', 'wsm_ajax_import_type');
 add_action('wp_ajax_wsm_get_types', 'wsm_ajax_get_types');
 add_action('wp_ajax_wsm_import_media', 'wsm_ajax_import_media');
 add_action('wp_ajax_wsm_replace_links', 'wsm_ajax_replace_links');
+add_action('wp_ajax_wsm_fix_authors', 'wsm_ajax_fix_authors');
 add_action('wp_ajax_wsm_reset', 'wsm_ajax_reset');
 
 function wsm_check() {
@@ -443,6 +480,7 @@ function wsm_ajax_reset() {
     delete_option(WSM_OPT_POST_MAP);
     delete_option(WSM_OPT_LINK_MAP);
     delete_option(WSM_OPT_TERM_MAP);
+    delete_option(WSM_OPT_AUTHOR_MAP);
     delete_option(WSM_OPT_LOG);
     wp_send_json_success(true);
 }
@@ -712,6 +750,66 @@ function wsm_ajax_get_types() {
     wp_send_json_success(array('types' => $types));
 }
 
+/**
+ * 把源站作者映射到本站用户：源站作者 ID => 本站用户 ID。
+ * 先查映射表，再按 slug / 登录名找本站已有用户，找不到就新建（用户名用源站 slug，显示名用源站名字，角色作者，随机密码）。
+ * 取不到作者信息时回退到当前操作用户。
+ */
+function wsm_map_author($base, $source_author_id, $embedded_author) {
+    $fallback = get_current_user_id();
+    if ($source_author_id <= 0 && empty($embedded_author)) {
+        return $fallback;
+    }
+    $map = wsm_get_opt(WSM_OPT_AUTHOR_MAP);
+    if ($source_author_id > 0 && isset($map[$source_author_id])) {
+        $uid = (int) $map[$source_author_id];
+        if (get_user_by('id', $uid)) {
+            return $uid;
+        }
+    }
+    $author = $embedded_author;
+    if (empty($author) && $source_author_id > 0) {
+        $r = wsm_remote_get($base . '/wp-json/wp/v2/users/' . $source_author_id);
+        if (!is_wp_error($r) && is_array($r['body'])) {
+            $author = $r['body'];
+        }
+    }
+    if (empty($author)) {
+        return $fallback;
+    }
+    $slug = sanitize_title(isset($author['slug']) ? $author['slug'] : '');
+    $name = isset($author['name']) ? html_entity_decode(wp_strip_all_tags($author['name']), ENT_QUOTES, 'UTF-8') : '';
+    if ($slug === '') {
+        $slug = 'author' . (int) $source_author_id;
+    }
+    $user = get_user_by('slug', $slug);
+    if (!$user) {
+        $user = get_user_by('login', $slug);
+    }
+    if ($user) {
+        if ($source_author_id > 0) {
+            $map[$source_author_id] = (int) $user->ID;
+            update_option(WSM_OPT_AUTHOR_MAP, $map, false);
+        }
+        return (int) $user->ID;
+    }
+    $uid = wp_insert_user(array(
+        'user_login'    => $slug,
+        'user_nicename' => $slug,
+        'display_name'  => $name !== '' ? $name : $slug,
+        'user_pass'     => wp_generate_password(16, true, true),
+        'role'          => 'author',
+    ));
+    if (is_wp_error($uid)) {
+        return $fallback;
+    }
+    if ($source_author_id > 0) {
+        $map[$source_author_id] = (int) $uid;
+        update_option(WSM_OPT_AUTHOR_MAP, $map, false);
+    }
+    return (int) $uid;
+}
+
 function wsm_ajax_import_type() {
     wsm_check();
     $base = wsm_source_base();
@@ -727,7 +825,7 @@ function wsm_ajax_import_type() {
 
     $url = $base . '/wp-json/wp/v2/' . $rest_base
         . '?per_page=' . $per_page . '&page=' . $page
-        . '&orderby=date&order=asc&context=' . $ctx . '&status=' . $status;
+        . '&orderby=date&order=asc&context=' . $ctx . '&status=' . $status . '&_embed=author';
     $r = wsm_remote_get($url);
     if (is_wp_error($r)) {
         wp_send_json_error($r->get_error_message());
@@ -772,6 +870,9 @@ function wsm_ajax_import_type() {
         );
         $new_status = isset($status_map[$item['status']]) ? $status_map[$item['status']] : 'publish';
 
+        // 作者：按源站同步（源站没有同名用户时自动新建），取不到时用当前操作用户
+        $author_id = wsm_map_author($base, isset($item['author']) ? (int) $item['author'] : 0, isset($item['_embedded']['author'][0]) ? $item['_embedded']['author'][0] : null);
+
         $postarr = array(
             'post_type'    => $type,
             'post_title'   => $title,
@@ -781,7 +882,7 @@ function wsm_ajax_import_type() {
             'post_date'    => $item['date'],
             'post_date_gmt' => isset($item['date_gmt']) ? $item['date_gmt'] : '',
             'post_name'    => sanitize_title($item['slug']),
-            'post_author'  => get_current_user_id(),
+            'post_author'  => $author_id,
         );
         // 分类 / 标签（只对文章类型）
         if ($type === 'post') {
@@ -846,6 +947,79 @@ function wsm_ajax_import_type() {
         'skipped'     => $skipped,
         'media_failed' => $media_failed,
         'total_pages' => $total_pages,
+        'log'         => $log,
+    ));
+}
+
+/* ---- 修复已搬文章的作者：按每篇文章存的源站 ID 去源站取作者，重新映射 ---- */
+function wsm_ajax_fix_authors() {
+    wsm_check();
+    $base = wsm_source_base();
+    if ($base === '') {
+        wp_send_json_error('请填写源站点地址。');
+    }
+    $offset = isset($_POST['offset']) ? max(0, (int) $_POST['offset']) : 0;
+    $batch = 10;
+    $statuses = array('publish', 'draft', 'pending', 'private', 'future');
+    $all = get_posts(array(
+        'post_type'      => array('post', 'page'),
+        'posts_per_page' => -1,
+        'meta_key'       => '_wsm_source_id',
+        'fields'         => 'ids',
+        'post_status'    => $statuses,
+    ));
+    $total = count($all);
+    $q = new WP_Query(array(
+        'post_type'      => array('post', 'page'),
+        'posts_per_page' => $batch,
+        'offset'         => $offset,
+        'orderby'        => 'ID',
+        'order'          => 'ASC',
+        'meta_key'       => '_wsm_source_id',
+        'fields'         => 'ids',
+        'post_status'    => $statuses,
+        'no_found_rows'  => true,
+    ));
+    $updated = 0;
+    $skipped = 0;
+    $failed = 0;
+    $log = array();
+    foreach ($q->posts as $pid) {
+        $old_id = (int) get_post_meta($pid, '_wsm_source_id', true);
+        $post = get_post($pid);
+        if (!$post || $old_id <= 0) {
+            $skipped++;
+            continue;
+        }
+        $rest = ($post->post_type === 'page') ? 'pages' : 'posts';
+        $r = wsm_remote_get($base . '/wp-json/wp/v2/' . $rest . '/' . $old_id . '?_embed=author');
+        if (is_wp_error($r) || empty($r['body']) || !is_array($r['body'])) {
+            $failed++;
+            $log[] = '源站找不到文章 #' . $old_id . '（' . $post->post_title . '），已跳过。';
+            continue;
+        }
+        $item = $r['body'];
+        $uid = wsm_map_author($base, isset($item['author']) ? (int) $item['author'] : 0, isset($item['_embedded']['author'][0]) ? $item['_embedded']['author'][0] : null);
+        if ((int) $post->post_author === $uid) {
+            $skipped++;
+            continue;
+        }
+        $ok = wp_update_post(array('ID' => $pid, 'post_author' => $uid), true);
+        if (is_wp_error($ok)) {
+            $failed++;
+            $log[] = '更新失败：' . $post->post_title;
+        } else {
+            $updated++;
+        }
+    }
+    $next_offset = $offset + count($q->posts);
+    wp_send_json_success(array(
+        'updated'     => $updated,
+        'skipped'     => $skipped,
+        'failed'      => $failed,
+        'total'       => $total,
+        'next_offset' => $next_offset,
+        'has_more'    => $next_offset < $total,
         'log'         => $log,
     ));
 }
